@@ -4,10 +4,11 @@ Native Apple TV client for Tunarr, with a program guide, live playback and Top S
 
 ## Seasonal icon artwork
 
-The active icon source is [Design/ZooTV.png](Design/ZooTV.png), the approved flat
-Christmas illustration. Its original is retained in
-[Design/concepts/zootv-christmas-flat.png](Design/concepts/zootv-christmas-flat.png).
-The previous Halloween artwork is preserved unchanged in
+The active icon source is [Design/ZooTV.png](Design/ZooTV.png), the flat
+New Year's illustration. Its original is retained in
+[Design/concepts/zootv-new-years-flat.png](Design/concepts/zootv-new-years-flat.png).
+Previous seasonal artwork is preserved unchanged in
+[Design/concepts/zootv-christmas-flat.png](Design/concepts/zootv-christmas-flat.png) and
 [Design/concepts/zootv-teal-halloween.png](Design/concepts/zootv-teal-halloween.png).
 
 Home Screen artwork at 400×240 and 800×480, and App Store artwork at 1280×768,

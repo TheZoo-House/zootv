@@ -4,6 +4,11 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_call:
+    inputs:
+      sha:
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -14,12 +19,15 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 30
     concurrency:
-      group: zootv-checks-${{ github.ref }}
-      cancel-in-progress: true
+      group: zootv-checks-${{ inputs.sha != '' && format('release-{0}', inputs.sha) || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
       - uses: ./.github/actions/setup-xcode
-      - uses: ruby/setup-ruby@v1
+      - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b # v1
         with:
           ruby-version: "3.3"
       - name: Check release helpers
@@ -37,9 +45,3 @@ jobs:
             -destination 'generic/platform=tvOS Simulator' \
             -derivedDataPath "$RUNNER_TEMP/ZooTVCheck" \
             CODE_SIGNING_ALLOWED=NO build
-
-  testflight:
-    needs: checks
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.TESTFLIGHT_ENABLED == 'true'
-    uses: ./.github/workflows/testflight.yml
-    secrets: inherit
