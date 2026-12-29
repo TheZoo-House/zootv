@@ -69,8 +69,8 @@ jobs:
   publish:
     name: Archive and publish tvOS
     needs: [preflight, freeze, verify]
-    # A skipped verify is a pass; a failed one stops the release.
-    if: ${{ !failure() && !cancelled() }}
+    # A skipped verify means preflight already reused a passing CI run; failed or cancelled verify must block publish.
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.freeze.result == 'success' && (needs.verify.result == 'success' || needs.verify.result == 'skipped') }}
     runs-on: xcode-27
     environment: testflight
     timeout-minutes: 60
