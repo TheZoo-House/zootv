@@ -58,6 +58,37 @@ final class LifecycleTests: XCTestCase {
         state.begin(automatic: true)
         XCTAssertEqual(state.fail(session: state.id), .fail)
     }
+    func testShortItemsCannotRetuneForeverOrHandleTheSameEndTwice() {
+        var state = PlaybackSession()
+        state.begin()
+        for expected in [PlaybackSession.Recovery.retry, .retry, .fail] {
+            let id = state.id
+            state.receive(.playing, session: id)
+            XCTAssertEqual(state.fail(session: id, earlyEnd: true), expected)
+            XCTAssertNil(state.fail(session: id))
+            if expected == .retry { state.begin(automatic: true) }
+        }
+    }
+
+    func testBackgroundOnlyResumesActivePlaybackAndCloseCancelsIt() {
+        var state = PlaybackSession()
+        state.begin()
+        state.receive(.playing, session: state.id)
+        state.stop(background: true)
+        XCTAssertTrue(state.resumeOnActive)
+        state.stop()
+        XCTAssertFalse(state.resumeOnActive)
+
+        state.begin()
+        let old = state.id
+        state.receive(.paused, session: old)
+        state.stop(background: true)
+        XCTAssertFalse(state.resumeOnActive)
+        XCTAssertEqual(state.phase, .paused)
+        XCTAssertNil(state.fail(session: old, earlyEnd: true))
+        XCTAssertFalse(state.receive(.playing, session: old))
+    }
+
     func testUserTuneResetsBudget() {
         var state = PlaybackSession()
         state.begin()

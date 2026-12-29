@@ -1,4 +1,6 @@
 import XCTest
+import ImageIO
+import UniformTypeIdentifiers
 @testable import ZooTVCore
 
 final class TopShelfTests: XCTestCase {
@@ -8,6 +10,29 @@ final class TopShelfTests: XCTestCase {
         let xml = "<tv><programme channel=\"a\" start=\"20260926120000 +0000\" stop=\"20260926130000 +0000\"><title>Show</title>\(tag)</programme></tv>"
         return try XCTUnwrap(XMLTVParser.parse(Data(xml.utf8), baseURL: base).first)
     }
+    func testShelfTitlesHandleUnnumberedChannelsAndMissingTitles() throws {
+        let channel = Channel(id: "a", number: "", name: "Cinema", streamURL: base)
+        let entry = try programme(icon: nil)
+        XCTAssertEqual(channel.shelfTitle(entry), "Show")
+        let blank = Programme(channelID: "a", title: "", summary: "", start: entry.start, end: entry.end)
+        XCTAssertEqual(channel.shelfTitle(blank), "Cinema")
+        let numbered = Channel(id: "a", number: "5", name: "News", streamURL: base)
+        XCTAssertEqual(numbered.shelfTitle(blank), "5 · News")
+        XCTAssertEqual(numbered.shelfTitle(entry), "5 · Show")
+    }
+    func testLargePosterDownsamplesAtDisplayResolution() throws {
+        let context = try XCTUnwrap(CGContext(data: nil, width: 1920, height: 2880, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        let data = NSMutableData()
+        let jpeg = try XCTUnwrap(CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(jpeg, try XCTUnwrap(context.makeImage()), nil)
+        XCTAssertTrue(CGImageDestinationFinalize(jpeg))
+        let poster = try XCTUnwrap(PosterLoader.thumbnail(data as Data, maxPixels: 432))
+        XCTAssertEqual(poster.width, 288)
+        XCTAssertEqual(poster.height, 432)
+        XCTAssertNil(PosterLoader.thumbnail(Data(), maxPixels: 432))
+    }
+
     func testPosterIconParsed() throws {
         XCTAssertEqual(try programme(icon: "https://example.test/api/programs/1/artwork/poster").artworkURL?.absoluteString,
                        "https://example.test/api/programs/1/artwork/poster")

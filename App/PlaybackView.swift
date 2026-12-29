@@ -8,10 +8,13 @@ import AVKit
     private(set) var session = PlaybackSession()
     var buffering: Bool { session.buffering }
     var hasPicture = false
-    private var intentionallyPaused = false
+    var needsResume: Bool { session.phase == .paused && player.currentItem == nil }
+    private var tunedURL: URL?
+    private var endObservers: [NSObjectProtocol] = []
     private var statusObservation: NSKeyValueObservation?
     private var timeObservation: NSKeyValueObservation?
     private var timeout: Task<Void, Never>?
+    private var subtitleTask: Task<Void, Never>?
     /// WebVTT tracks of the current item; nil hides the Subtitles control.
     private(set) var subtitles: (group: AVMediaSelectionGroup, options: [AVMediaSelectionOption])?
     private(set) var subtitlesOn = UserDefaults.standard.bool(forKey: "subtitlesOn")
@@ -21,21 +24,47 @@ import AVKit
         player.appliesMediaSelectionCriteriaAutomatically = false
     }
 
+    isolated deinit { stop() }
+
+    // Explicit Watch / Top Shelf actions always return a paused viewer to live TV.
+    func watch(_ requested: Channel) {
+        if channel.id != requested.id || tunedURL != requested.streamURL ||
+            session.phase == .paused || session.phase == .stopped || error != nil {
+            tune(requested)
+        } else {
+            channel = requested
+        }
+    }
+
     /// `automatic` re-tunes after a stall or failure keep the retry budget; viewer tunes reset it.
     func tune(_ channel: Channel, automatic: Bool = false) {
         stop()
         session.begin(automatic: automatic)
         let generation = session.id
         self.channel = channel
-        error = nil; hasPicture = false; intentionallyPaused = false
+        error = nil; hasPicture = false
         // Keep AVPlayer's default read-ahead: a cap below Tunarr's 4 s HLS segment length stalls on every network hiccup.
+        tunedURL = channel.streamURL
         let item = AVPlayerItem(url: channel.streamURL)
-        statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
-            let failed = item.status == .failed
+        let identity = ObjectIdentifier(item)
+        let started = ContinuousClock.now
+        // Status and terminal notifications can race. Both must charge the same retry budget.
+        let itemFailed: @Sendable (String) -> Void = { [weak self] message in
             Task { @MainActor [weak self] in
-                guard let self, failed, let recovery = self.session.fail(session: generation) else { return }
-                self.recover(recovery, "This channel could not play. Check your connection and try again.")
+                guard let self, let current = self.player.currentItem, ObjectIdentifier(current) == identity,
+                      let recovery = self.session.fail(session: generation, earlyEnd: started.duration(to: .now) < .seconds(30))
+                else { return }
+                self.recover(recovery, message)
             }
+        }
+        for name in [AVPlayerItem.didPlayToEndTimeNotification, AVPlayerItem.failedToPlayToEndTimeNotification] {
+            let token = NotificationCenter.default.addObserver(forName: name, object: item, queue: nil) { _ in
+                itemFailed("The live stream ended. Try tuning in again.")
+            }
+            endObservers.append(token)
+        }
+        statusObservation = item.observe(\.status, options: [.new]) { item, _ in
+            if item.status == .failed { itemFailed("This channel could not play. Check your connection and try again.") }
         }
         timeObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
             let status = player.timeControlStatus
@@ -43,11 +72,11 @@ import AVKit
                 guard let self, self.session.id == generation else { return }
                 switch status {
                 case .playing:
-                    guard !self.intentionallyPaused,
+                    guard self.session.phase != .paused,
                           self.session.receive(.playing, session: generation) else { return }
                     self.timeout?.cancel(); self.timeout = nil
                 case .waitingToPlayAtSpecifiedRate:
-                    guard !self.intentionallyPaused,
+                    guard self.session.phase != .paused,
                           self.session.receive(.waiting, session: generation) else { return }
                     self.armTimeout(generation)
                 default: break
@@ -57,9 +86,9 @@ import AVKit
         player.replaceCurrentItem(with: item)
         armTimeout(generation)
         player.play()
-        Task { [weak self] in
+        subtitleTask = Task { [weak self] in
             guard let group = try? await item.asset.loadMediaSelectionGroup(for: .legible),
-                  let self, self.session.id == generation else { return }
+                  !Task.isCancelled, let self, self.session.id == generation else { return }
             // AVFoundation lists a CEA-608 "CC" option for every HLS stream without CLOSED-CAPTIONS=NONE; Tunarr never sends 608.
             let options = group.options.filter { $0.mediaType == .subtitle }
             guard !options.isEmpty else { return }
@@ -79,9 +108,9 @@ import AVKit
         item.select(index.map { options[$0] }, in: group)
     }
     func togglePause() {
-        guard error == nil else { return }
-        intentionallyPaused.toggle()
-        if intentionallyPaused {
+        guard error == nil, session.phase != .stopped else { return }
+        if needsResume { tune(channel); return }
+        if session.phase != .paused {
             session.receive(.paused, session: session.id)
             timeout?.cancel(); timeout = nil
             player.pause()
@@ -107,14 +136,18 @@ import AVKit
     }
     func scenePhaseChanged(_ phase: ScenePhase) {
         // Siri and other temporary overlays must keep the current stream and picture intact.
-        if phase == .background { stop() }
-        else if phase == .active, session.phase == .stopped, error == nil { tune(channel) }
+        if phase == .background { stop(background: true) }
+        else if phase == .active, session.resumeOnActive, error == nil { tune(channel) }
     }
-    func stop() {
-        session.stop(); hasPicture = false; subtitles = nil
+    func stop(background: Bool = false) {
+        tunedURL = nil
+        session.stop(background: background); hasPicture = false; subtitles = nil
         timeout?.cancel(); timeout = nil
+        subtitleTask?.cancel(); subtitleTask = nil
         statusObservation?.invalidate(); statusObservation = nil
         timeObservation?.invalidate(); timeObservation = nil
+        for token in endObservers { NotificationCenter.default.removeObserver(token) }
+        endObservers.removeAll()
         player.pause(); player.replaceCurrentItem(with: nil)
     }
 }
@@ -129,69 +162,90 @@ struct PlaybackView: View {
     /// Stops the show and returns to the plain guide.
     let close: () -> Void
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var showInfo = false
     @FocusState private var controlsFocus: String?
     @State private var hideTask: Task<Void, Never>?
-    @State private var tooltip: String?
-    @State private var tooltipTask: Task<Void, Never>?
+
+    private var controlsAvailable: Bool {
+        !guideShown && scenePhase != .background && model.error == nil && !model.needsResume
+    }
+    private var canSurf: Bool { channels.contains { $0.id != model.channel.id } }
+    private var videoState: String {
+        if model.error != nil { return "Playback failed" }
+        switch model.session.phase {
+        case .paused: return "paused"
+        case .stopped, .failed: return "stopped"
+        case .playing where model.hasPicture: return "playing-\(model.channel.number)"
+        default: return "buffering"
+        }
+    }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             let generation = model.session.id
-            NativePlayer(player: model.player, state: model.hasPicture && model.session.phase == .playing ? "playing-\(model.channel.number)" : "buffering") {
+            NativePlayer(player: model.player, state: videoState) {
                 if model.session.id == generation { model.hasPicture = true }
-            }.id(generation).ignoresSafeArea()
+            }.id(generation).ignoresSafeArea().accessibilityHidden(guideShown || model.error != nil || model.needsResume)
             if !guideShown {
-                if !showInfo && model.error == nil {
+                if model.needsResume {
+                    VStack(spacing: 26) {
+                        Text(model.channel.name).font(.title.bold()).padding(.bottom, 56)
+                        TVAction("Resume", "play.fill", id: "resumePlayback") { model.togglePause(); reveal() }
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity).background { Backdrop() }
+                } else if !showInfo && model.error == nil {
                     // Invisible focus target so Select/swipes can reveal controls. A custom style is required:
                     // tvOS draws a white highlight platter over focused `.plain` buttons.
                     Button { reveal() } label: { Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity) }
-                        .buttonStyle(InvisibleButtonStyle()).focusEffectDisabled()
+                        .buttonStyle(RemoteButtonStyle()).focusEffectDisabled()
                         .focused($controlsFocus, equals: "surface")
                         .accessibilityIdentifier("showControls")
                         .accessibilityLabel("Show channel controls")
                 }
                 if model.buffering {
                     VStack(spacing: 20) {
-                        ProgressView()
+                        ProgressView().tint(tangerine)
                         Text("\(model.session.reconnecting ? "Reconnecting to" : "Tuning") \(model.channel.name)…").font(.headline)
-                    }.padding(.horizontal, 60).padding(.vertical, 40).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28))
+                    }.padding(.horizontal, 60).padding(.vertical, 40).background(night.opacity(0.92), in: RoundedRectangle(cornerRadius: 24))
                 }
                 if let error = model.error {
                     VStack(spacing: 24) {
-                        Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 64)).foregroundStyle(amber)
+                        Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 64)).foregroundStyle(tangerine)
                         Text("Unable to play").font(.title.bold())
                         Text(error).foregroundStyle(.secondary).multilineTextAlignment(.center)
                         HStack(spacing: 30) {
-                            Button("Retry", systemImage: "arrow.clockwise") { model.tune(model.channel) }
-                            Button("Guide") { close() }
-                        }.padding(.top, 16)
-                    }.frame(maxWidth: 900).padding(60).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 36))
-                } else if showInfo {
+                            TVAction("Retry", "arrow.clockwise", id: "retryPlayback") { model.tune(model.channel); reveal() }
+                            TVAction("Guide", "square.grid.2x2.fill", id: "closePlayback") { close() }
+                        }.padding(.top, 64)
+                    }.frame(maxWidth: 900).padding(60).background(night.opacity(0.96), in: RoundedRectangle(cornerRadius: 28))
+                } else if showInfo && !model.needsResume {
                     overlay.transition(.opacity)
                 }
             }
         }
-        .onAppear { if !guideShown { reveal() } }
-        .onDisappear { hideTask?.cancel(); tooltipTask?.cancel() }
+        .onChange(of: controlsAvailable, initial: true) { _, available in
+            if available { reveal() } else { dismissControls() }
+        }
+        .onChange(of: voiceOver) { _, _ in if showInfo { reveal() } }
+        .onDisappear { dismissControls() }
         .onChange(of: controlsFocus) { _, focus in
-            tooltipTask?.cancel(); tooltip = nil
-            guard let focus, focus != "surface" else { return }
-            tooltipTask = Task {
-                do { try await Task.sleep(for: .seconds(0.8)) } catch { return }
-                withAnimation(.easeOut(duration: 0.2)) { tooltip = focus }
+            if showInfo, focus != nil, focus != "surface" { reveal() }
+        }
+        .onExitCommand(perform: guideShown ? nil : {
+            // Back hides visible controls first; a second press stops the show and returns to the guide.
+            if showInfo && model.error == nil && !model.needsResume { hide() } else { close() }
+        })
+        .onMoveCommand { direction in
+            guard controlsAvailable else { return }
+            if !showInfo && canSurf && (direction == .up || direction == .down) {
+                surf(direction == .up ? 1 : -1)
+            } else {
+                reveal()
             }
         }
-        .onChange(of: guideShown) { _, shown in
-            if shown { hideTask?.cancel(); showInfo = false } else { reveal() }
-        }
-        .onExitCommand {
-            // Back hides visible controls first; a second press stops the show and returns to the guide.
-            if showInfo && model.error == nil { hide() } else { close() }
-        }
-        .onMoveCommand { _ in reveal() }
         .onPlayPauseCommand {
+            guard !guideShown, model.error == nil, scenePhase != .background else { return }
             model.togglePause()
             reveal()
         }
@@ -199,75 +253,74 @@ struct PlaybackView: View {
             model.scenePhaseChanged(phase)
         }
     }
-    /// Cable-box style info banner: channel on the left, what's on to the right, controls underneath.
+    /// Keep the picture visible above the shared programme title and remote controls.
     private var overlay: some View {
         TimelineView(.everyMinute) { context in
             let current = guide?.now(on: model.channel, at: context.date)
-            VStack(alignment: .leading, spacing: 84) {  // Room for control tooltips.
-                Spacer()
-                HStack(alignment: .top, spacing: 48) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(model.channel.number).font(.system(size: 88, weight: .heavy).monospacedDigit()).foregroundStyle(amber)
-                        Text(model.channel.name).font(.system(size: 28, weight: .semibold)).foregroundStyle(.secondary).lineLimit(2)
-                    }.frame(width: 280, alignment: .leading)
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text(current?.title ?? "No program information").font(.system(size: 56, weight: .bold)).lineLimit(1)
-                        if let current {
-                            Text("\(current.start.clock) – \(current.end.clock)").font(.title3.monospacedDigit()).foregroundStyle(.secondary)
-                            if !current.summary.isEmpty {
-                                Text(current.summary).font(.callout).lineLimit(3).frame(maxWidth: 1200, alignment: .leading)
-                            }
-                        }
-                        if model.session.phase == .paused {
-                            Label("Paused", systemImage: "pause.fill").font(.callout.bold()).foregroundStyle(amber)
-                        }
+            HStack(alignment: .bottom, spacing: 80) {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let current {
+                        ProgrammeInfo(programme: current, timingAt: nil, channel: model.channel)
+                    } else {
+                        HStack(spacing: 14) {
+                            if !model.channel.number.isEmpty { Text(model.channel.number).monospacedDigit().fixedSize().foregroundStyle(tangerine) }
+                            Text(model.channel.name)
+                        }.font(.system(size: 44, weight: .bold)).lineLimit(1)
+                        Text("No program information").font(.system(size: 27)).foregroundStyle(mist)
                     }
-                }
-                HStack(spacing: 30) {
-                    control("Previous channel", "chevron.left", id: "previousChannel", focus: "previous") { surf(-1) }
-                    control("Guide", "square.grid.2x2.fill", id: "backToGuide", focus: "guide") { showGuide() }
+                    if model.session.phase == .paused {
+                        Label("Paused", systemImage: "pause.fill").font(.callout.bold()).foregroundStyle(tangerine)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 24) {
+                    TVAction("Previous channel", "chevron.left", id: "previousChannel", focus: $controlsFocus) { surf(-1) }
+                        .disabled(!canSurf)
+                    TVAction("Guide", "square.grid.2x2.fill", id: "backToGuide", focus: $controlsFocus) { showGuide() }
                     // Always present so the row doesn't shift when the track list loads; dimmed until a track exists.
-                    control(model.subtitlesOn ? "Subtitles On" : "Subtitles Off",
-                            model.subtitlesOn ? "captions.bubble.fill" : "captions.bubble", id: "subtitles", focus: "subtitles") {
+                    TVAction(model.subtitlesOn ? "Subtitles On" : "Subtitles Off",
+                            model.subtitlesOn ? "captions.bubble.fill" : "captions.bubble", id: "subtitles", focus: $controlsFocus) {
                         model.toggleSubtitles(); reveal()
                     }.disabled(model.subtitles == nil)
-                    control("Next channel", "chevron.right", id: "nextChannel", focus: "next") { surf(1) }
-                }.padding(.leading, 328)
+                    TVAction("Next channel", "chevron.right", id: "nextChannel", focus: $controlsFocus, tipAlignment: .topTrailing) { surf(1) }
+                        .disabled(!canSurf)
+                }.fixedSize()
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .padding(.bottom, 20)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
             .background {
                 VStack(spacing: 0) {
                     Spacer()
                     // Short fade, then near-solid behind the text so bright scenes stay readable.
-                    LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black.opacity(0.85), location: 0.35),
-                                           .init(color: .black.opacity(0.95), location: 1)],
-                                   startPoint: .top, endPoint: .bottom).frame(height: 720)
+                    LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: night.opacity(0.84), location: 0.52),
+                                           .init(color: night.opacity(0.99), location: 1)],
+                                   startPoint: .top, endPoint: .bottom).frame(height: 620)
                 }.ignoresSafeArea().allowsHitTesting(false)
             }
         }
     }
-    /// Icon-only control; its name appears above it once focus rests on it.
-    private func control(_ title: String, _ systemImage: String, id: String, focus: String,
-                         action: @escaping () -> Void) -> some View {
-        Button(action: action) { Label(title, systemImage: systemImage).labelStyle(.iconOnly) }
-            .accessibilityIdentifier(id).focused($controlsFocus, equals: focus)
-            .overlay(alignment: .top) {
-                if tooltip == focus {
-                    Text(title).font(.callout.bold()).fixedSize().padding(.horizontal, 16).padding(.vertical, 8)
-                        .background(.regularMaterial, in: Capsule()).offset(y: -66).transition(.opacity)
-                }
-            }
-    }
     private func surf(_ step: Int) {
-        guard !channels.isEmpty, let index = channels.firstIndex(where: { $0.id == model.channel.id }) else { return }
-        model.tune(channels[(index + step + channels.count) % channels.count]); reveal()
+        guard canSurf, let first = channels.first else { return }
+        let next = channels.neighbor(of: model.channel.id, step: step) ?? first
+        model.tune(next)
+        reveal()
+    }
+    private func dismissControls() {
+        hideTask?.cancel()
+        hideTask = nil
+        showInfo = false
+        controlsFocus = nil
     }
     private func reveal() {
-        if !showInfo { withAnimation(.easeOut(duration: 0.2)) { showInfo = true }; controlsFocus = "guide" }
+        guard controlsAvailable else { return }
+        if !showInfo {
+            withAnimation(.easeOut(duration: 0.2)) { showInfo = true }
+            controlsFocus = "backToGuide"
+        }
         hideTask?.cancel()
+        guard model.session.phase != .paused, !voiceOver else { return }
         hideTask = Task {
             do { try await Task.sleep(for: .seconds(4)) } catch { return }
-            hide()
+            if controlsAvailable && model.session.phase != .paused { hide() }
         }
     }
     private func hide() {
@@ -277,8 +330,66 @@ struct PlaybackView: View {
     }
 }
 
-private struct InvisibleButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View { configuration.label.contentShape(Rectangle()) }
+/// Native tvOS action with a name that appears when remote focus rests on it.
+struct TVAction: View {
+    let title: String
+    let symbol: String
+    let id: String
+    let focus: FocusState<String?>.Binding?
+    let size: CGFloat
+    let tipAlignment: Alignment
+    let action: () -> Void
+    @FocusState private var localFocus: String?
+    @State private var showTitle = false
+
+    init(_ title: String, _ symbol: String, id: String, focus: FocusState<String?>.Binding? = nil,
+         size: CGFloat = 88, tipAlignment: Alignment = .top, action: @escaping () -> Void) {
+        self.size = size
+        self.tipAlignment = tipAlignment
+        self.title = title; self.symbol = symbol; self.id = id; self.focus = focus; self.action = action
+    }
+
+    var body: some View {
+        let target = focus ?? $localFocus
+        let focused = target.wrappedValue == id
+        Button(action: action) {
+            Label(title, systemImage: symbol).labelStyle(.iconOnly)
+                .font(.system(size: size * 0.37, weight: .semibold))
+                .foregroundStyle(focused ? night : .white)
+                .frame(width: size, height: size)
+                .background(focused ? tangerine : Color.white.opacity(0.14), in: Circle())
+                .overlay { Circle().strokeBorder(.white.opacity(focused ? 0 : 0.20), lineWidth: 1.5) }
+        }
+        .buttonStyle(RemoteButtonStyle()).focusEffectDisabled()
+        .accessibilityIdentifier(id)
+        .focused(target, equals: id)
+        .scaleEffect(focused ? 1.1 : 1)
+        .animation(.easeOut(duration: 0.16), value: focused)
+        .overlay(alignment: tipAlignment) {
+            if focused && showTitle {
+                Text(title).font(.system(size: 24, weight: .semibold)).fixedSize()
+                    .foregroundStyle(.white).shadow(color: .black, radius: 4, y: 1)
+                    .offset(y: -51).transition(.opacity)
+            }
+        }
+        .task(id: focused) {
+            showTitle = false
+            guard focused else { return }
+            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+            withAnimation(.easeOut(duration: 0.16)) { showTitle = true }
+        }
+    }
+}
+
+private struct RemoteButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .contentShape(Rectangle())
+            .opacity(enabled ? 1 : 0.42)
+            .scaleEffect(configuration.isPressed ? 0.93 : 1)
+    }
 }
 
 // AVPlayerLayer avoids AVPlayerViewController taking over tvOS focus/modal accessibility.

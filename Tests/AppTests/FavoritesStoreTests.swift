@@ -190,4 +190,27 @@ final class FavoritesStoreTests: XCTestCase {
         XCTAssertTrue(cloud.writes.keys.allSatisfy { $0.utf16.count <= 128 }, "Long channel IDs must fit iCloud's key limit")
         XCTAssertNil(store.syncError)
     }
+
+    @MainActor func testAccountChangeBeforeNewTokenPreservesSubsequentEditsAcrossRelaunch() {
+        let (defaults, cloud, center) = fixture()
+        var identity: NSObject? = "account-a" as NSString
+        var store: FavoritesStore? = FavoritesStore(defaults: defaults, cloud: cloud, notifications: center, identity: { identity })
+        store!.toggle("old")
+        cloud.dictionaryRepresentation = [:]
+        cloud.writes = [:]
+        identity = nil
+        notify(cloud, center, reason: NSUbiquitousKeyValueStoreAccountChange)
+        store!.toggle("new")
+        XCTAssertFalse(store!.isFavorite("old"))
+        XCTAssertTrue(store!.isFavorite("new"))
+        XCTAssertTrue(cloud.writes.isEmpty)
+        store = nil
+
+        identity = "account-b" as NSString
+        let restored = FavoritesStore(defaults: defaults, cloud: cloud, notifications: center, identity: { identity })
+        XCTAssertTrue(restored.isFavorite("new"))
+        XCTAssertEqual(cloud.writes.count, 1)
+        restored.toggle("another")
+        XCTAssertEqual(cloud.writes.count, 2)
+    }
 }

@@ -39,3 +39,13 @@ xcodebuild -project ZooTV.xcodeproj -scheme ZooTV \
 ```
 
 Live UI tests require your configured server and streams. Stop playback afterward.
+
+## Offline guide benchmark
+
+This compares schedule lookups for 10 and 100 channels and checks 1,200 timestamps.
+The second timestamp measurement includes XML parsing. Results are informational.
+
+```sh
+swiftc -O -parse-as-library Core/*.swift Benchmarks/GuideBenchmark.swift -o /tmp/zootv-guide-benchmark
+/tmp/zootv-guide-benchmark
+```

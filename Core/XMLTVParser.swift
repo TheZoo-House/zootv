@@ -65,21 +65,32 @@ public final class XMLTVParser: NSObject, XMLParserDelegate {
         while j < b.count, (isHex ? hex : decimal).contains(b[j]) { j += 1 }
         return j > start && j < b.count && b[j] == UInt8(ascii: ";")
     }
-    public static func date(_ value: String) -> Date? {
+    private lazy var zoned = Self.formatter("yyyyMMddHHmmss Z")
+    private lazy var utc = Self.formatter("yyyyMMddHHmmss")
+
+    private static func formatter(_ format: String) -> DateFormatter {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.isLenient = false
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        for format in ["yyyyMMddHHmmss Z", "yyyyMMddHHmmss"] {
-            formatter.dateFormat = format
-            if let date = formatter.date(from: value) { return date }
-        }
-        return nil
+        formatter.dateFormat = format
+        return formatter
+    }
+
+    public static func date(_ value: String) -> Date? {
+        XMLTVParser(baseURL: nil).timestamp(value)
+    }
+    private func timestamp(_ value: String) -> Date? {
+        zoned.date(from: value) ?? utc.date(from: value)
     }
     public func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?, attributes attributeDict: [String: String]) {
-        element = name
-        if name == "tv" { sawTV = true }
+        if !sawTV {
+            guard name == "tv" else { parser.abortParsing(); return }
+            sawTV = true
+        }
+        // Some feeds supply translations in repeated sibling elements.
+        element = (name == "title" && !title.isEmpty) || (name == "desc" && !summary.isEmpty) ? "" : name
         if name == "programme" { attributes = attributeDict; title = ""; summary = ""; icon = nil }
         if name == "icon", attributes != nil, icon == nil, let src = attributeDict["src"] { icon = artwork(src) }
     }
@@ -96,9 +107,11 @@ public final class XMLTVParser: NSObject, XMLParserDelegate {
         if element == "desc" { summary += string }
     }
     public func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
+        if element == "title" { title = title.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if element == "desc" { summary = summary.trimmingCharacters(in: .whitespacesAndNewlines) }
         if name == "programme", let a = attributes,
-           let id = a["channel"], let s = a["start"].flatMap(Self.date), let e = a["stop"].flatMap(Self.date), e > s {
-            programmes.append(Programme(channelID: id, title: title.trimmingCharacters(in: .whitespacesAndNewlines), summary: summary.trimmingCharacters(in: .whitespacesAndNewlines), start: s, end: e, artworkURL: icon))
+           let id = a["channel"], let s = a["start"].flatMap(timestamp), let e = a["stop"].flatMap(timestamp), e > s {
+            programmes.append(Programme(channelID: id, title: title, summary: summary, start: s, end: e, artworkURL: icon))
         }
         if name == "programme" { attributes = nil }
         element = ""
