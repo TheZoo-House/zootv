@@ -2,13 +2,15 @@ import XCTest
 
 final class ZooTVUITests: XCTestCase {
     @MainActor private func select(_ element: XCUIElement, in app: XCUIApplication, duration: TimeInterval = 0) {
+        focus(element, in: app)
+        guard element.hasFocus else { return }
+        if duration > 0 { XCUIRemote.shared.press(.select, forDuration: duration) }
+        else { XCUIRemote.shared.press(.select) }
+    }
+    @MainActor private func focus(_ element: XCUIElement, in app: XCUIApplication) {
         for _ in 0..<25 {
-            if element.hasFocus {
-                if duration > 0 { XCUIRemote.shared.press(.select, forDuration: duration) }
-                else { XCUIRemote.shared.press(.select) }
-                return
-            }
-            let focused = app.buttons.matching(NSPredicate(format: "hasFocus == true")).firstMatch
+            if element.hasFocus { return }
+            let focused = app.descendants(matching: element.elementType).matching(NSPredicate(format: "hasFocus == true")).firstMatch
             guard focused.exists else { XCUIRemote.shared.press(.down); continue }
             print("FOCUS", focused.identifier, focused.label, focused.frame, "TARGET", element.identifier, element.frame)
             let from = focused.frame, to = element.frame
@@ -20,6 +22,53 @@ final class ZooTVUITests: XCTestCase {
         }
         XCTFail("Could not focus \(element.identifier)")
     }
+    @MainActor func testGuidePreviewFollowsChannelFocus() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        defer { app.terminate() }
+        let title = app.staticTexts["guidePreviewTitle"]
+        for number in ["101", "102"] {
+            let channel = app.buttons["channel-\(number)"]
+            XCTAssertTrue(channel.waitForExistence(timeout: 30))
+            focus(channel, in: app)
+            let live = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "live-\(number)-")).firstMatch
+            XCTAssertTrue(live.waitForExistence(timeout: 5))
+            let listing = live.label
+            let prefix = channel.label.components(separatedBy: ", Watch live")[0].replacingOccurrences(of: ", Favorite", with: "")
+            let expected = String(listing.dropFirst(prefix.count + 2)).components(separatedBy: ", ON NOW,")[0]
+            XCTAssertFalse(expected.isEmpty)
+            expectation(for: NSPredicate(format: "label == %@", expected), evaluatedWith: title)
+            waitForExpectations(timeout: 5)
+            XCTAssertTrue(channel.hasFocus)
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "Guide preview \(number)"; shot.lifetime = .keepAlways; add(shot)
+        }
+    }
+
+    @MainActor func testHiddenControlsChannelUpAndDown() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        defer { app.terminate() }
+        let channel = app.buttons["channel-101"]
+        XCTAssertTrue(channel.waitForExistence(timeout: 30))
+        select(channel, in: app)
+        let video = app.otherElements["liveVideo"]
+        func waitForChannel(_ number: String) {
+            expectation(for: NSPredicate(format: "value == %@", "playing-\(number)"), evaluatedWith: video)
+            waitForExpectations(timeout: 35)
+        }
+        waitForChannel("101")
+        XCTAssertTrue(app.buttons["showControls"].waitForExistence(timeout: 12))
+        XCUIRemote.shared.press(.up)
+        waitForChannel("102")
+        XCTAssertTrue(app.buttons["showControls"].waitForExistence(timeout: 12))
+        XCUIRemote.shared.press(.down)
+        waitForChannel("101")
+        stopPlayback(app)
+    }
+
     @MainActor func testFavoritesMenuOrderingAndPersistence() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -134,24 +183,28 @@ final class ZooTVUITests: XCTestCase {
         let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "Deep link into 102"; shot.lifetime = .keepAlways; add(shot)
         stopPlayback(app)
     }
-    /// Needs ZooTV second in the Home Screen's top row, as on a fresh simulator (Settings, ZooTV).
+    /// The runner and ZooTV can install in either order on the Home Screen.
     @MainActor func testTopShelfPosterOpensChannel() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launch()  // Refreshing the guide asks tvOS to reload the Top Shelf.
+        app.launch()
+        defer { app.terminate() }
         XCTAssertTrue(app.buttons["channel-101"].waitForExistence(timeout: 30))
+        let home = XCUIApplication(bundleIdentifier: "com.apple.HeadBoard")
         XCUIRemote.shared.press(.home)
-        sleep(2)
-        for _ in 0..<4 { XCUIRemote.shared.press(.left) }
-        XCUIRemote.shared.press(.right)
-        sleep(10)
+        let icon = home.icons["ZooTV"]
+        XCTAssertTrue(icon.waitForExistence(timeout: 5))
+        focus(icon, in: home)
+        XCTAssertTrue(home.otherElements["On now"].waitForExistence(timeout: 10))
         let shelf = XCTAttachment(screenshot: XCUIScreen.main.screenshot()); shelf.name = "Top Shelf On now"; shelf.lifetime = .keepAlways; add(shelf)
         XCUIRemote.shared.press(.up)
-        sleep(2)
+        let poster = home.cells.matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        XCTAssertTrue(poster.waitForExistence(timeout: 5))
+        let number = poster.label.components(separatedBy: " · ")[0]
         let focused = XCTAttachment(screenshot: XCUIScreen.main.screenshot()); focused.name = "Top Shelf poster focused"; focused.lifetime = .keepAlways; add(focused)
         XCUIRemote.shared.press(.select)
         let video = app.otherElements["liveVideo"]
-        expectation(for: NSPredicate(format: "value BEGINSWITH 'playing-'"), evaluatedWith: video)
+        expectation(for: NSPredicate(format: "value == %@", "playing-\(number)"), evaluatedWith: video)
         waitForExpectations(timeout: 45)
         let playing = XCTAttachment(screenshot: app.screenshot()); playing.name = "Opened from Top Shelf"; playing.lifetime = .keepAlways; add(playing)
         stopPlayback(app)

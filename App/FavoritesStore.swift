@@ -116,6 +116,10 @@ extension NSUbiquitousKeyValueStore: FavoritesCloudStorage {}
         switch reason {
         case NSUbiquitousKeyValueStoreAccountChange:
             if !awaitingAccount { values = [:]; pending = [:] }
+            // The store reset is authoritative even when the new token arrives later.
+            // Forget the old token so that arrival cannot reset post-change edits again.
+            if !identityAvailable { account = nil; identityKnown = false }
+            syncError = nil
             awaitingAccount = false
         case NSUbiquitousKeyValueStoreInitialSyncChange:
             awaitingAccount = false
@@ -141,7 +145,12 @@ extension NSUbiquitousKeyValueStore: FavoritesCloudStorage {}
     }
 
     private func flush() {
-        guard !awaitingAccount, identityAvailable else { return }
+        guard !awaitingAccount, identityAvailable else {
+            if awaitingAccount && !pending.isEmpty {
+                syncError = "Favorites saved on this Apple TV. Waiting for iCloud."
+            }
+            return
+        }
         var proposed = cloud.dictionaryRepresentation
         var handedOff: [String] = []
         for (key, value) in pending {

@@ -14,7 +14,8 @@ public enum PlaylistParser {
                 var attributes: [String: String] = [:]
                 for match in regex.matches(in: line, range: NSRange(line.startIndex..., in: line)) {
                     if let key = Range(match.range(at: 1), in: line), let value = Range(match.range(at: 2), in: line) {
-                        attributes[String(line[key])] = String(line[value])
+                        let field = line[value].trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !field.isEmpty { attributes[String(line[key])] = field }
                     }
                 }
                 // Find the display-name separator outside quoted attributes.
@@ -23,7 +24,7 @@ public enum PlaylistParser {
                     if line[i] == "\"" { quoted.toggle() }
                     if line[i] == "," && !quoted { separator = i; break }
                 }
-                let title = separator.map { String(line[line.index(after: $0)...]) } ?? ""
+                let title = separator.map { line[line.index(after: $0)...].trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
                 let id = attributes["tvg-id"] ?? attributes["channel-id"] ?? ""
                 pending = id.isEmpty ? nil : (id, attributes["tvg-chno"] ?? "", attributes["tvg-name"] ?? title)
             } else if !line.isEmpty && !line.hasPrefix("#"), let item = pending {

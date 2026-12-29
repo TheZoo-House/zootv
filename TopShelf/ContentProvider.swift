@@ -8,7 +8,7 @@ final class ContentProvider: TVTopShelfContentProvider {
         let section = TVTopShelfItemCollection<TVTopShelfSectionedItem>(items: guide.channels.map { channel in
             let programme = guide.now(on: channel, at: now)
             let item = TVTopShelfSectionedItem(identifier: channel.id)
-            item.title = "\(channel.number) · \(programme?.title ?? channel.name)"
+            item.title = channel.shelfTitle(programme)
             item.imageShape = .poster
             item.setImageURL(programme?.artworkURL ?? placeholder, for: [.screenScale1x, .screenScale2x])
             let action = TVTopShelfAction(url: DeepLink.play(channel: channel.id))

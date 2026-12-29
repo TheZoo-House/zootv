@@ -46,6 +46,7 @@ final class GuideTests: XCTestCase {
     }
     func testXMLTVUTCAndOffsetAgree() {
         XCTAssertEqual(XMLTVParser.date("20260926120000 -0400"), XMLTVParser.date("20260926160000 +0000"))
+        XCTAssertEqual(XMLTVParser.date("20260926160000"), XMLTVParser.date("20260926160000 +0000"))
         XCTAssertNil(XMLTVParser.date("not a date"))
     }
     func testXMLTextEntitiesAndInvalidDurations() throws {
@@ -92,7 +93,7 @@ final class GuideTests: XCTestCase {
         XCTAssertEqual(try XMLTVParser.parse(Data(xml.utf8)).count, 0)
     }
     func testXMLRejectsMalformedAndDTD() {
-        for xml in ["<tv><programme></tv>", "<!DOCTYPE tv [<!ENTITY x SYSTEM 'file:///etc/passwd'>]><tv/>", "<html/>",
+        for xml in ["<tv><programme></tv>", "<!DOCTYPE tv [<!ENTITY x SYSTEM 'file:///etc/passwd'>]><tv/>", "<html/>", "<html><tv/></html>",
                     "<tv><programme>a & b</tv>", "<!DOCTYPE tv [<!ENTITY x 'y'>]><tv>a & b</tv>", "<tv><!-- a & b <title>c & d</title></tv>", "<tv/>&", "<tv>&#0;</tv>"] {
             XCTAssertThrowsError(try XMLTVParser.parse(Data(xml.utf8)), xml) { XCTAssertEqual($0 as? GuideError, .invalidXML) }
         }
@@ -107,8 +108,158 @@ final class GuideTests: XCTestCase {
         XCTAssertEqual(guide.now(on: channel, at: a.end)?.title, "B")
         XCTAssertEqual(guide.visible(on: channel, from: a.end, to: b.end).count, 1)
     }
+    func testPreviewResolvesFocusAgainstTheLatestSchedule() {
+        let channel = Channel(id: "a", number: "1", name: "Cinema", streamURL: base)
+        let start = Date(timeIntervalSince1970: 100)
+        let first = Programme(channelID: "a", title: "First", summary: "", start: start, end: start.addingTimeInterval(60))
+        let next = Programme(channelID: "a", title: "Next", summary: "", start: first.end, end: first.end.addingTimeInterval(60))
+        let guide = Guide(channels: [channel], programmes: [first, next])
+        XCTAssertEqual(guide.preview(on: channel, focusedID: nil, at: start), first)
+        XCTAssertEqual(guide.preview(on: channel, focusedID: next.id, at: start), next)
+        XCTAssertEqual(guide.preview(on: channel, focusedID: first.id, at: first.end), next)
+        XCTAssertNil(guide.preview(on: channel, focusedID: nil, at: next.end))
+        let updated = Programme(channelID: "a", title: "Revised", summary: "New", start: next.start, end: next.end)
+        let refreshed = Guide(channels: [channel], programmes: [first, updated])
+        XCTAssertEqual(refreshed.preview(on: channel, focusedID: next.id, at: start), updated)
+        let removed = Guide(channels: [channel], programmes: [first])
+        XCTAssertEqual(removed.preview(on: channel, focusedID: next.id, at: start), first)
+    }
     func testUnknownChannelHasNoSchedule() {
         let channel = Channel(id: "missing", number: "1", name: "Test", streamURL: base)
         XCTAssertNil(Guide(channels: [channel], programmes: []).now(on: channel, at: Date()))
+    }
+
+    func testPlaylistUsesFallbackForBlankAttributes() throws {
+        let text = """
+        #EXTM3U
+        #EXTINF:-1 tvg-id="one" tvg-chno="1" tvg-name="",Cinema
+        /one
+        #EXTINF:-1 tvg-id=" " channel-id="two" tvg-chno="2",News
+        /two
+        #EXTINF:-1 tvg-id="three" tvg-chno="3",Music
+        /three
+        """
+        let channels = try PlaylistParser.parse(text, baseURL: base)
+        XCTAssertEqual(channels.map(\.id), ["one", "two", "three"])
+        XCTAssertEqual(channels.map(\.name), ["Cinema", "News", "Music"])
+    }
+
+    func testRepeatedListingsAndTranslationsDoNotDuplicateTheSlotOrText() throws {
+        let slot = """
+        <programme channel="a" start="20260926120000 +0000" stop="20260926130000 +0000">
+          <title>News &amp; Weather</title><title lang="fr">Météo</title>
+          <desc>Local forecast</desc><desc lang="fr">Prévisions</desc>
+        </programme>
+        """
+        let playlist = Data("#EXTM3U\n#EXTINF:-1 tvg-id=\"a\",News\n/live".utf8)
+        let guide = try GuideClient(baseURL: base).guide(playlist: playlist, xml: Data("<tv>\(slot)\(slot)</tv>".utf8))
+        XCTAssertEqual(guide.programmes.map(\.title), ["News & Weather"])
+        XCTAssertEqual(guide.programmes.map(\.summary), ["Local forecast"])
+    }
+
+    func testScheduleOutageDoesNotHideChannelsOrAcceptAnInvalidPlaylist() throws {
+        let client = try GuideClient(baseURL: base)
+        let playlist = Data("#EXTM3U\n#EXTINF:-1 tvg-id=\"a\",Cinema\n/live".utf8)
+        for xml in [nil, Data("<tv><broken></tv>".utf8)] {
+            let partial = try client.guide(playlist: playlist, xml: xml)
+            XCTAssertEqual(partial.channels.map(\.streamURL), [base.appendingPathComponent("live")])
+            XCTAssertTrue(partial.scheduleUnavailable)
+            XCTAssertThrowsError(try client.guide(playlist: Data(), xml: xml))
+        }
+        XCTAssertFalse(try client.guide(playlist: playlist, xml: Data("<tv/>".utf8)).scheduleUnavailable)
+    }
+
+    func testRefreshKeepsOnlyCurrentChannelsAndRecoversFromFailures() {
+        let a = Channel(id: "a", number: "1", name: "Cinema", streamURL: base)
+        let b = Channel(id: "b", number: "2", name: "News", streamURL: base)
+        let now = Date(timeIntervalSince1970: 100)
+        let listings = [a,b].map { Programme(channelID: $0.id, title: $0.name, summary: "", start: now, end: now.addingTimeInterval(60)) }
+        var state = GuideRefresh()
+        state.record(.failure(URLError(.notConnectedToInternet)), at: now)
+        XCTAssertNil(state.guide)
+        XCTAssertNil(state.lastSuccess)
+        XCTAssertTrue(state.warning?.contains("connection") == true)
+        state.record(.success(Guide(channels: [a,b], programmes: listings)), at: now)
+        state.record(.failure(GuideError.invalidPlaylist), at: now.addingTimeInterval(1))
+        XCTAssertEqual(state.guide?.channels, [a,b])
+        XCTAssertEqual(state.warning, GuideError.invalidPlaylist.localizedDescription)
+        state.record(.success(Guide(channels: [b], programmes: [], scheduleUnavailable: true)), at: now.addingTimeInterval(2))
+        XCTAssertEqual(state.guide?.programmes, [listings[1]])
+        XCTAssertEqual(state.lastSuccess, now)
+        XCTAssertTrue(state.warning?.contains("Schedule unavailable") == true)
+        let recovery = now.addingTimeInterval(3)
+        state.record(.success(Guide(channels: [b], programmes: [])), at: recovery)
+        XCTAssertEqual(state.guide?.programmes, [])
+        XCTAssertEqual(state.lastSuccess, recovery)
+        XCTAssertNil(state.warning)
+    }
+
+    func testRulerTracksViewportAndStopsAtScheduleEnd() {
+        let now = Date(timeIntervalSince1970: 0)
+        func ticks(_ offset: CGFloat, end: Double = 864000, width: CGFloat = 360, scale: CGFloat = 0.1) -> [Double] {
+            Guide.rulerTicks(now: now, end: now.addingTimeInterval(end), offset: offset,
+                             width: width, inset: 20, pointsPerSecond: scale).map(\.timeIntervalSince1970)
+        }
+        XCTAssertEqual(ticks(0), [0, 1800, 3600])
+        XCTAssertEqual(ticks(740), [5400, 7200, 9000, 10800, 12600])
+        XCTAssertEqual(ticks(740, end: 9000), [5400, 7200])
+        XCTAssertEqual(ticks(-15), [0, 1800, 3600])
+        XCTAssertEqual(ticks(20, width: 720, scale: 0.2), [0, 1800, 3600, 5400])
+        XCTAssertTrue(ticks(0, end: 0).isEmpty)
+        XCTAssertTrue(ticks(0, end: -1).isEmpty)
+    }
+
+    func testInterleavedSchedulesKeepTheirOwnOrderGapsAndOverlaps() {
+        let a = Channel(id: "a", number: "1", name: "Cinema", streamURL: base)
+        let b = Channel(id: "b", number: "2", name: "News", streamURL: base)
+        let start = Date(timeIntervalSince1970: 0)
+        func listing(_ channel: Channel, _ offset: Double) -> Programme {
+            Programme(channelID: channel.id, title: channel.name, summary: "",
+                      start: start.addingTimeInterval(offset), end: start.addingTimeInterval(offset + 60))
+        }
+        let first = listing(a, 0), overlap = listing(a, 30), later = listing(a, 120), other = listing(b, 0)
+        let guide = Guide(channels: [a,b], programmes: [later, overlap, other, first])
+        XCTAssertEqual(guide.schedule(for: a), [first, overlap, later])
+        XCTAssertEqual(guide.schedule(for: b), [other])
+        XCTAssertEqual(guide.now(on: a, at: overlap.start), first)
+        XCTAssertNil(guide.now(on: a, at: overlap.end))
+    }
+
+    func testNeighborFollowsGuideOrderAndWraps() {
+        let channels = ["a", "b", "c"].map { Channel(id: $0, number: $0, name: $0, streamURL: base) }
+        let order = Guide(channels: channels, programmes: []).orderedChannels(favorites: ["c"])
+        XCTAssertEqual(order.neighbor(of: "a", step: 1)?.id, "b")
+        XCTAssertEqual(order.neighbor(of: "a", step: -1)?.id, "c")
+        XCTAssertEqual(order.neighbor(of: "c", step: -1)?.id, "b")
+        XCTAssertEqual(order.neighbor(of: "b", step: 1)?.id, "c")
+        XCTAssertEqual([channels[0]].neighbor(of: "a", step: 1), channels[0])
+        XCTAssertNil(order.neighbor(of: "missing", step: 1))
+        XCTAssertNil([Channel]().neighbor(of: "a", step: -1))
+    }
+
+    func testRemainingMinutesOnlyDuringLiveWindow() {
+        let start = Date(timeIntervalSince1970: 0)
+        let show = Programme(channelID: "a", title: "News", summary: "", start: start, end: start.addingTimeInterval(61))
+        XCTAssertNil(show.minutesLeft(at: start.addingTimeInterval(-1)))
+        XCTAssertEqual(show.minutesLeft(at: start), 2)
+        XCTAssertEqual(show.minutesLeft(at: start.addingTimeInterval(1)), 1)
+        XCTAssertNil(show.minutesLeft(at: show.end))
+    }
+
+    func testConcurrentFeedsKeepTimestampOffsetsLocalToEachListing() async throws {
+        func feed(_ offset: String) -> Data {
+            Data("""
+            <tv>
+              <programme channel="a" start="20260926120000 \(offset)" stop="20260926180000"><title>First</title></programme>
+              <programme channel="a" start="20260926180000" stop="20260926210000 +0200"><title>Second</title></programme>
+            </tv>
+            """.utf8)
+        }
+        let east = feed("+0200"), west = feed("-0400")
+        async let e = XMLTVParser.parse(east)
+        async let w = XMLTVParser.parse(west)
+        let (first, second) = try await (e, w)
+        XCTAssertEqual(first.map { $0.end.timeIntervalSince($0.start) }, [28800, 3600])
+        XCTAssertEqual(second.map { $0.end.timeIntervalSince($0.start) }, [7200, 3600])
     }
 }
