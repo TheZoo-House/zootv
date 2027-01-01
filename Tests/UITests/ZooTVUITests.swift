@@ -46,7 +46,7 @@ final class ZooTVUITests: XCTestCase {
         }
     }
 
-    @MainActor func testHiddenControlsChannelUpAndDown() {
+    @MainActor func testChannelUpAndDown() {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launch()
@@ -62,8 +62,7 @@ final class ZooTVUITests: XCTestCase {
         waitForChannel("101")
         XCTAssertTrue(app.buttons["showControls"].waitForExistence(timeout: 12))
         XCUIRemote.shared.press(.up)
-        waitForChannel("102")
-        XCTAssertTrue(app.buttons["showControls"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.staticTexts["102"].waitForExistence(timeout: 5), "Changing channels must open the info bar")
         XCUIRemote.shared.press(.down)
         waitForChannel("101")
         stopPlayback(app)
