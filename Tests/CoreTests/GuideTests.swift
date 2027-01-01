@@ -13,6 +13,21 @@ final class GuideTests: XCTestCase {
             XCTAssertEqual(guide.orderedChannels(favorites: favorites).map(\.id), expected)
         }
     }
+    func testPostersCoverEveryCurrentProgrammeBeforeTheNextOnes() {
+        let now = Date(timeIntervalSince1970: 10_000)
+        let channels = ["a", "b", "c"].map { Channel(id: $0, number: $0, name: $0, streamURL: base) }
+        func programme(_ channel: String, _ start: TimeInterval, _ poster: String?) -> Programme {
+            Programme(channelID: channel, title: "", summary: "", start: now + start, end: now + start + 100,
+                      artworkURL: poster.map { base.appending(path: $0) })
+        }
+        let guide = Guide(channels: channels, programmes: [
+            programme("a", -150, "a-ended"), programme("a", -50, "a-now"), programme("a", 50, "a-next"), programme("a", 150, "a-later"),
+            programme("b", -50, nil), programme("b", 50, "b-next"),
+            programme("c", -50, "c-now")
+        ])
+        XCTAssertEqual(guide.posters(for: [channels[2], channels[0], channels[1]], at: now).map(\.lastPathComponent),
+                       ["c-now", "a-now", "a-next", "b-next"])
+    }
     func testPlaylistAttributesQuotedCommaAndOrdering() throws {
         let text = """
         #EXTM3U

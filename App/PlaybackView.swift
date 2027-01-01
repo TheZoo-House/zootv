@@ -238,7 +238,7 @@ struct PlaybackView: View {
         })
         .onMoveCommand { direction in
             guard controlsAvailable else { return }
-            if !showInfo && canSurf && (direction == .up || direction == .down) {
+            if canSurf && (direction == .up || direction == .down) {
                 surf(direction == .up ? 1 : -1)
             } else {
                 reveal()

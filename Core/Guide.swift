@@ -74,6 +74,12 @@ public struct Guide: Sendable {
         schedules[channelID]?.first { $0.id == id }
     }
 
+    /// Every channel's current poster in row order, then the ones that replace them when those programmes end.
+    func posters(for channels: [Channel], at date: Date) -> [URL] {
+        let airing = channels.map { schedule(for: $0).filter { $0.end > date }.prefix(2).map(\.artworkURL) }
+        return airing.compactMap { $0.first ?? nil } + airing.compactMap { $0.dropFirst().first ?? nil }
+    }
+
     // A refreshed feed may replace or remove the focused programme without moving focus.
     func preview(on channel: Channel, focusedID: Programme.ID?, at date: Date) -> Programme? {
         if let focusedID, let match = listing(id: focusedID, on: channel.id), match.end > date {

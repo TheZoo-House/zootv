@@ -26,6 +26,7 @@ struct GuideView: View {
     /// What the info panel describes. Tiles report focus into it so moving focus doesn't rebuild the grid.
     @State private var selection = GuideSelection()
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.displayScale) private var displayScale
     private let window: TimeInterval = 2 * 60 * 60
 
     var body: some View {
@@ -42,13 +43,13 @@ struct GuideView: View {
         .task {
             while !Task.isCancelled {
                 if scenePhase == .active {
-                    await store.refresh()
+                    await refreshGuide()
                 }
                 do { try await Task.sleep(for: .seconds(60)) } catch { break }
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await store.refresh() } }
+            if phase == .active { Task { await refreshGuide() } }
         }
         .onOpenURL { url in
             guard let id = DeepLink.channelID(from: url) else { return }
@@ -111,6 +112,13 @@ struct GuideView: View {
         return guide.orderedChannels(favorites: Set(ids))
     }
 
+    private func refreshGuide() async {
+        await store.refresh()
+        guard let guide = store.guide else { return }
+        // Posters are ready before focus reaches them, so scrolling never waits for one.
+        await PosterLoader.shared.preload(guide.posters(for: orderedChannels, at: .now), maxPixels: GuidePoster.pixels(at: displayScale))
+    }
+
     private func grid(channels: [Channel]) -> some View {
         TimelineView(.periodic(from: .now, by: 10)) { context in
             VStack(alignment: .leading, spacing: 30) {
@@ -153,7 +161,7 @@ struct GuideView: View {
     }
 
     private var retryGuide: some View {
-        TVAction("Try again", "arrow.clockwise", id: "retryGuide", size: store.guide == nil ? 88 : 50) { Task { await store.refresh() } }
+        TVAction("Try again", "arrow.clockwise", id: "retryGuide", size: store.guide == nil ? 88 : 50) { Task { await refreshGuide() } }
     }
 
     private func focusChannel(_ id: String?) {
@@ -364,7 +372,7 @@ private struct GuideRow: View, Equatable {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(TileStyle(fill: live ? Color(red: 0.195, green: 0.142, blue: 0.136) : .white.opacity(0.068),
-                                           extent: width, live: live) {
+                                           extent: width) {
                         selection.focus(programme: programme)
                     })
                     .accessibilityIdentifier("\(live ? "live" : "future")-\(channel.number)-\(programme.start.timeIntervalSince1970)")
@@ -418,7 +426,13 @@ private struct GuidePoster: View {
     let channel: Channel
     @Environment(\.displayScale) private var scale
     @State private var image: CGImage?
-    private let height: CGFloat = 216
+    private static let height: CGFloat = 216
+    static func pixels(at scale: CGFloat) -> Int { Int(height * scale) }
+
+    init(url: URL?, channel: Channel) {
+        self.url = url; self.channel = channel
+        _image = State(initialValue: url.flatMap(PosterLoader.shared.cached))
+    }
 
     var body: some View {
         ZStack {
@@ -434,14 +448,14 @@ private struct GuidePoster: View {
                 }.foregroundStyle(tangerine).padding(12)
             }
         }
-        .frame(width: height * 2 / 3, height: height)
+        .frame(width: Self.height * 2 / 3, height: Self.height)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityIdentifier("guidePoster")
         .accessibilityLabel(image == nil ? channel.displayName : "Program poster")
         .task(id: url) {
             guard let url else { return }
-            let loaded = try? await PosterLoader.shared.poster(url, maxPixels: Int(height * scale))
+            let loaded = try? await PosterLoader.shared.poster(url, maxPixels: Self.pixels(at: scale))
             if !Task.isCancelled { image = loaded }
         }
     }
@@ -557,17 +571,15 @@ struct TileStyle: ButtonStyle {
     var fill: Color
     /// Width the tile's background spans when it is wider than the focusable label.
     var extent: CGFloat?
-    var live = false
     var activeRow: () -> Bool = { false }
     var onFocus: () -> Void
     func makeBody(configuration: Configuration) -> some View {
-        Tile(configuration: configuration, fill: fill, extent: extent, live: live, activeRow: activeRow, onFocus: onFocus)
+        Tile(configuration: configuration, fill: fill, extent: extent, activeRow: activeRow, onFocus: onFocus)
     }
     private struct Tile: View {
         let configuration: Configuration
         let fill: Color
         let extent: CGFloat?
-        let live: Bool
         let activeRow: () -> Bool
         let onFocus: () -> Void
         @Environment(\.isFocused) private var focused
@@ -583,11 +595,6 @@ struct TileStyle: ButtonStyle {
                             if !focused && activeRow() {
                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                                     .strokeBorder(tangerine, lineWidth: 3)
-                            }
-                        }
-                        .overlay(alignment: .leading) {
-                            if live && !focused {
-                                Capsule().fill(tangerine).frame(width: min(5, extent ?? 5), height: 52)
                             }
                         }
                         .frame(width: extent)
